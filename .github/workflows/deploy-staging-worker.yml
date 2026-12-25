@@ -1,0 +1,133 @@
+# Sube SOLO el Worker de staging (elesfit-90-api-staging) desde un SHA revisado de elesfit/Reto90.
+# Pensado para lanzarse desde el teléfono: no pide pegar claves. La configuración web pública
+# de staging se lee del frontend de staging ya publicado, y los limitadores y secretos se leen
+# del Worker actual. Nunca toca producción, no borra secretos y vuelve solo a la versión
+# anterior si /health no responde bien.
+name: Deploy ELESFIT staging Worker
+on:
+  workflow_dispatch:
+    inputs:
+      source_revision:
+        description: SHA completo revisado de elesfit/Reto90 (40 caracteres)
+        required: true
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: staging-worker-only
+  cancel-in-progress: false
+env:
+  WORKER: elesfit-90-api-staging
+  STAGING_HOST: api-staging.elesfit.com.ar
+  LIVE_CONFIG_URL: https://elesfit.com.ar/Reto90-staging/mapa/firebase-config.js
+  CF_API: https://api.cloudflare.com/client/v4
+jobs:
+  deploy:
+    if: github.repository == 'elesfit/Reto90-staging'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validar SHA y token
+        env:
+          SOURCE_REVISION: ${{ inputs.source_revision }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          [[ "$SOURCE_REVISION" =~ ^[0-9a-f]{40}$ ]] || { echo "SHA inválido"; exit 1; }
+          [ -n "$CLOUDFLARE_API_TOKEN" ] || { echo "Falta el secreto CLOUDFLARE_API_TOKEN en este repositorio"; exit 1; }
+      - uses: actions/checkout@v4
+        with:
+          repository: elesfit/Reto90
+          ref: ${{ inputs.source_revision }}
+          path: src
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Leer configuración web pública de staging
+        run: |
+          curl -fsS "$LIVE_CONFIG_URL" -o live-config.js
+          node --input-type=module -e '
+            import { readFileSync, appendFileSync } from "node:fs";
+            const src=readFileSync("live-config.js","utf8");
+            const m=src.match(/firebaseConfig\s*=\s*(\{[\s\S]*?\})\s*;/);
+            if(!m) throw Error("No se encontró firebaseConfig en el frontend de staging");
+            const c=JSON.parse(m[1]);
+            if(c.projectId!=="elesfit-90-staging") throw Error("El frontend publicado no es de staging");
+            const api=(src.match(/apiBase\s*=\s*"([^"]+)"/)||[])[1];
+            if(api!=="https://api-staging.elesfit.com.ar") throw Error("apiBase inesperado");
+            console.log("::add-mask::"+c.apiKey);
+            const map={apiKey:"API_KEY",authDomain:"AUTH_DOMAIN",projectId:"PROJECT_ID",storageBucket:"STORAGE_BUCKET",messagingSenderId:"MESSAGING_SENDER_ID",appId:"APP_ID"};
+            for(const [k,s] of Object.entries(map)){ if(typeof c[k]!=="string"||!c[k]) throw Error("Falta "+k); appendFileSync(process.env.GITHUB_ENV,`ELESFIT_STAGING_FIREBASE_${s}=${c[k]}\n`); }'
+      - name: Leer cuenta, limitadores, secretos y versión actual del Worker
+        id: current
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          H="Authorization: Bearer $CLOUDFLARE_API_TOKEN"
+          curl -fsS -H "$H" "$CF_API/accounts" > accounts.json
+          n=$(jq '.result|length' accounts.json); [ "$n" = "1" ] || { echo "El token debe ver exactamente 1 cuenta (ve $n)"; exit 1; }
+          ACC=$(jq -r '.result[0].id' accounts.json); echo "CLOUDFLARE_ACCOUNT_ID=$ACC" >> "$GITHUB_ENV"
+          curl -fsS -H "$H" "$CF_API/accounts/$ACC/workers/scripts/$WORKER/settings" > settings.json
+          NS=$(jq -c '[.result.bindings[]|select(.type=="ratelimit")|{(.name):(.namespace_id|tostring)}]|add' settings.json)
+          [ "$(echo "$NS" | jq 'length')" = "6" ] || { echo "Se esperaban 6 limitadores"; exit 1; }
+          echo "ELESFIT_STAGING_RATE_LIMIT_NAMESPACES=$NS" >> "$GITHUB_ENV"
+          curl -fsS -H "$H" "$CF_API/accounts/$ACC/workers/scripts/$WORKER/secrets" > secrets.json
+          jq -r '.result[].name' secrets.json | sort > secrets-before.txt
+          for s in ADMIN_UID_ALLOWLIST FIREBASE_SERVICE_ACCOUNT_JSON FIREBASE_WEB_API_KEY; do grep -qx "$s" secrets-before.txt || { echo "Falta el secreto $s en el Worker"; exit 1; }; done
+          echo "Secretos (solo nombres):"; cat secrets-before.txt
+          curl -fsS -H "$H" "$CF_API/accounts/$ACC/workers/scripts/$WORKER/deployments" > deployments.json
+          PREV=$(jq -r '.result.deployments[0].versions[0].version_id' deployments.json)
+          [ -n "$PREV" ] && [ "$PREV" != "null" ] || { echo "No se pudo leer la versión actual"; exit 1; }
+          echo "Versión activa antes del deploy (vuelta atrás): $PREV"
+          echo "prev=$PREV" >> "$GITHUB_OUTPUT"
+      - name: Armar el paquete del Worker (calendario de la prueba interna)
+        working-directory: src
+        env:
+          ELESFIT_ENVIRONMENT: staging
+          ELESFIT_STAGING_API_BASE_URL: https://api-staging.elesfit.com.ar
+          ELESFIT_STAGING_INTERNAL_QA: "true"
+          ELESFIT_STAGING_TEST_START_1: "2026-12-21"
+          ELESFIT_STAGING_TEST_START_2: "2027-03-22"
+        run: |
+          node scripts/build-worker-staging.mjs > build.json
+          OUT=$(jq -r '.output' build.json); echo "WORKER_OUT=$OUT" >> "$GITHUB_ENV"
+          # La clave web sigue como secreto en Cloudflare (decisión de Leandro, 25/12): se saca de vars.
+          node --input-type=module -e '
+            import { readFileSync, writeFileSync } from "node:fs";
+            const f=process.argv[1]+"/wrangler.json"; const w=JSON.parse(readFileSync(f,"utf8"));
+            delete w.vars.FIREBASE_WEB_API_KEY;
+            const must={ELESFIT_ENVIRONMENT:"staging",FIREBASE_PROJECT_ID:"elesfit-90-staging",MP_SANDBOX_ENABLED:"false",ELESFIT_E02_ENABLED:"false",BASELINE_PHOTOS_ENABLED:"false",COMMUNITY_PURGE_ENABLED:"false"};
+            for(const [k,v] of Object.entries(must)) if(w.vars[k]!==v) throw Error(k+" debería ser "+v);
+            if(w.name!=="elesfit-90-api-staging"||w.workers_dev!==false||w.routes||(w.triggers?.crons||[]).length) throw Error("wrangler.json inesperado");
+            if((w.ratelimits||[]).length!==6) throw Error("Faltan limitadores");
+            writeFileSync(f,JSON.stringify(w,null,2)+"\n");
+            console.log(JSON.stringify({name:w.name,vars:w.vars,ratelimits:w.ratelimits.map(r=>r.name),crons:w.triggers.crons}));' "$OUT"
+          grep -q "timestamp.date(2026, 12, 21)" "$OUT/firestore.rules" && grep -q "timestamp.date(2027, 3, 22)" "$OUT/firestore.rules"
+      - name: Subir el Worker (wrangler 4.177.0)
+        working-directory: ${{ env.WORKER_OUT }}
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: npx -y wrangler@4.177.0 deploy --config wrangler.json
+      - name: Verificar /health y secretos; si falla, volver atrás
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          PREV: ${{ steps.current.outputs.prev }}
+        run: |
+          H="Authorization: Bearer $CLOUDFLARE_API_TOKEN"
+          ok=0
+          for i in 1 2 3 4 5 6; do
+            sleep 10
+            if curl -fsS "https://$STAGING_HOST/health" > health.json && jq -e '.ok==true and .service=="elesfit-90-api-staging" and .firebaseConfigured==true and .paymentsEnabled==false and .autoEnrollment==false' health.json >/dev/null; then ok=1; break; fi
+          done
+          cat health.json 2>/dev/null || true
+          curl -fsS -H "$H" "$CF_API/accounts/$CLOUDFLARE_ACCOUNT_ID/workers/scripts/$WORKER/secrets" | jq -r '.result[].name' | sort > secrets-after.txt
+          diff secrets-before.txt secrets-after.txt || ok=0
+          if [ "$ok" != "1" ]; then
+            echo "Falló la verificación: vuelvo a la versión $PREV"
+            curl -fsS -X POST -H "$H" -H "Content-Type: application/json" \
+              "$CF_API/accounts/$CLOUDFLARE_ACCOUNT_ID/workers/scripts/$WORKER/deployments" \
+              -d "{\"strategy\":\"percentage\",\"versions\":[{\"version_id\":\"$PREV\",\"percentage\":100}]}" >/dev/null
+            sleep 10; curl -fsS "https://$STAGING_HOST/health" || true
+            exit 1
+          fi
+          curl -fsS -H "$H" "$CF_API/accounts/$CLOUDFLARE_ACCOUNT_ID/workers/scripts/$WORKER/deployments" | jq '{nuevo_deployment:.result.deployments[0].id, version:.result.deployments[0].versions}'
+          echo "Worker de staging actualizado. Vuelta atrás manual si hiciera falta: versión $PREV"

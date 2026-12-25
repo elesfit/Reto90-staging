@@ -5,8 +5,8 @@ on:
   workflow_dispatch:
     inputs:
       firebase_config:
-        description: Public web Firebase staging configuration as JSON (not a service account key)
-        required: true
+        description: Public web Firebase staging configuration as JSON (not a service account key). Vacío = se toma del frontend de staging ya publicado.
+        required: false
         type: string
       source_revision:
         description: Full reviewed commit SHA of elesfit/Reto90
@@ -45,9 +45,26 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      - name: Resolve public staging config
+        env:
+          INPUT_CONFIG: ${{ inputs.firebase_config }}
+        run: |
+          if [ -z "$INPUT_CONFIG" ]; then
+            curl -fsS https://elesfit.com.ar/Reto90-staging/mapa/firebase-config.js -o live-config.js
+            node --input-type=module -e '
+              import { readFileSync, appendFileSync } from "node:fs";
+              const m=readFileSync("live-config.js","utf8").match(/firebaseConfig\s*=\s*(\{[\s\S]*?\})\s*;/);
+              if(!m) throw Error("No se encontró firebaseConfig en el frontend de staging");
+              const c=JSON.parse(m[1]); if(c.projectId!=="elesfit-90-staging") throw Error("Wrong project");
+              console.log("::add-mask::"+c.apiKey);
+              appendFileSync(process.env.GITHUB_ENV,"PUBLIC_FIREBASE_CONFIG="+JSON.stringify(c)+"\n");'
+            rm -f live-config.js
+          else
+            node -e 'console.log("::add-mask::"+JSON.parse(process.env.INPUT_CONFIG).apiKey)'
+            printf 'PUBLIC_FIREBASE_CONFIG=%s\n' "$(node -e 'process.stdout.write(JSON.stringify(JSON.parse(process.env.INPUT_CONFIG)))')" >> "$GITHUB_ENV"
+          fi
       - name: Build isolated staging frontend
         env:
-          PUBLIC_FIREBASE_CONFIG: ${{ inputs.firebase_config }}
           ELESFIT_STAGING_API_BASE_URL: https://api-staging.elesfit.com.ar
           ELESFIT_ENVIRONMENT: staging
           TEST_START_1: ${{ inputs.test_start_1 }}
